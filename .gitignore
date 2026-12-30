@@ -1,0 +1,4 @@
+﻿__pycache__/
+*.pt
+previews/
+checkpoints/
