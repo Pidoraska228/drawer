@@ -1,4 +1,5 @@
 import os
+import glob
 import numpy as np
 import cv2
 from PIL import Image as PILImage
@@ -8,7 +9,7 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
-from vector_artist import BezierStrokeTokenizer, NeuralVectorPainter
+from vector_artist import BezierStrokeTokenizer, IterativeVectorPainter
 
 SAVE_DIR = "/content/drive/MyDrive/VectorArtist" if os.path.exists("/content/drive/MyDrive") else "."
 
@@ -33,10 +34,16 @@ def extract_clean_ink_map(pil_img, img_size: int = 96) -> np.ndarray | None:
 
 
 def load_anime_rasters(limit: int = 1500):
-    cache_path = os.path.join(SAVE_DIR, "anime_ink_96_cache.pt")
-    if os.path.exists(cache_path):
-        print(f"Загружаю чистые карты линий из {cache_path}...")
-        return torch.load(cache_path, weights_only=False)
+    local_cache = os.path.join(SAVE_DIR, "anime_ink_96_cache.pt")
+    if os.path.exists(local_cache):
+        print(f"Загружаю локальный кэш из {local_cache}...")
+        return torch.load(local_cache, weights_only=False)
+
+    # Автопоиск готового кэша в /kaggle/input (если подключён Output прошлой версии!)
+    kaggle_caches = glob.glob("/kaggle/input/**/anime_ink_96_cache.pt", recursive=True)
+    if kaggle_caches:
+        print(f"Найден готовый кэш в Kaggle Input: {kaggle_caches[0]}!")
+        return torch.load(kaggle_caches[0], weights_only=False)
 
     ds = load_dataset("ComputerVisionAnimeProject/AnimeFaceColorization", split="train", streaming=True)
     imgs = []
@@ -54,7 +61,7 @@ def load_anime_rasters(limit: int = 1500):
     pbar.close()
 
     tensor_data = torch.from_numpy(np.stack(imgs))
-    torch.save(tensor_data, cache_path)
+    torch.save(tensor_data, local_cache)
     return tensor_data
 
 
@@ -74,7 +81,7 @@ def save_bezier_gif(strokes: torch.Tensor, out_path: str, size: int = 320):
 
     for i in range(pts.size(0)):
         poly = (pts[i].numpy() * half + half).astype(np.int32).reshape(-1, 1, 2)
-        thick = max(1, int(round(w[i, 0].item() * half * 1.1)))
+        thick = max(1, int(round(w[i, 0].item() * half * 0.9)))
         cv2.polylines(canvas, [poly], False, (22, 22, 26), thickness=thick, lineType=cv2.LINE_AA)
         frames.append(PILImage.fromarray(canvas.copy()))
 
@@ -108,19 +115,19 @@ def train():
     dataset = AnimeInkDataset(data_u8, augment=True)
     loader = DataLoader(dataset, batch_size=24, shuffle=True, num_workers=2, pin_memory=(device == "cuda"))
 
-    model = NeuralVectorPainter(
-        d_model=256, nhead=8, num_layers=6, num_strokes=64, img_size=96
+    model = IterativeVectorPainter(
+        d_model=256, nhead=8, num_layers=4, num_steps=8, strokes_per_step=8, img_size=96
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01)
-    epochs = 60
+    epochs = 50
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs * len(loader))
     tok = BezierStrokeTokenizer()
 
     ref_imgs = (data_u8[:2].float() / 255.0).unsqueeze(1).to(device)
     for idx in range(2):
         ref_png = ((1.0 - data_u8[idx].numpy().astype(np.float32) / 255.0) * 255.0).astype(np.uint8)
-        cv2.imwrite(os.path.join(prev_dir, f"v61_target_{idx}.png"), ref_png)
+        cv2.imwrite(os.path.join(prev_dir, f"v7_target_{idx}.png"), ref_png)
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -137,20 +144,18 @@ def train():
             scheduler.step()
 
             total_loss += metrics["loss"]
-            pbar.set_postfix(loss=f"{metrics['loss']:.3f}", fine=f"{metrics['fine']:.3f}")
+            pbar.set_postfix(loss=f"{metrics['loss']:.3f}", dice=f"{metrics['dice']:.3f}")
 
-        if epoch % 10 == 0 or epoch == 1:
+        if epoch % 5 == 0 or epoch == 1:
             print(f"[Epoch {epoch}] Avg Loss: {total_loss / len(loader):.4f}")
 
-        if epoch in (1, 15, 30, 45, 60):
-            torch.save(model.state_dict(), os.path.join(ckpt_dir, f"painter_v61_ep{epoch}.pt"))
-            model.eval()
-            with torch.no_grad():
-                pred_strokes = model.predict_strokes(ref_imgs)
-                for idx in range(2):
-                    with open(os.path.join(prev_dir, f"v61_draw_{idx}_ep{epoch}.svg"), "w", encoding="utf-8") as f:
-                        f.write(tok.strokes_to_svg(pred_strokes[idx]))
-                    save_bezier_gif(pred_strokes[idx], os.path.join(prev_dir, f"v61_timelapse_{idx}_ep{epoch}.gif"))
+        if epoch in (1, 10, 25, 40, 50):
+            torch.save(model.state_dict(), os.path.join(ckpt_dir, f"painter_v7_ep{epoch}.pt"))
+            pred_strokes = model.paint_full(ref_imgs)
+            for idx in range(2):
+                with open(os.path.join(prev_dir, f"v7_draw_{idx}_ep{epoch}.svg"), "w", encoding="utf-8") as f:
+                    f.write(tok.strokes_to_svg(pred_strokes[idx]))
+                save_bezier_gif(pred_strokes[idx], os.path.join(prev_dir, f"v7_timelapse_{idx}_ep{epoch}.gif"))
 
 
 if __name__ == "__main__":

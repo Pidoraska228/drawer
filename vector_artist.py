@@ -43,7 +43,7 @@ class BezierStrokeTokenizer:
             cx1, cy1 = to_px(c1[i])
             cx2, cy2 = to_px(c2[i])
             x1, y1 = to_px(p1[i])
-            sw = max(0.8, w[i, 0].item() * half * 1.2)
+            sw = max(0.7, w[i, 0].item() * half * 0.9)
             d = f"M {x0:.2f} {y0:.2f} C {cx1:.2f} {cy1:.2f}, {cx2:.2f} {cy2:.2f}, {x1:.2f} {y1:.2f}"
             paths.append(
                 f'<path d="{d}" fill="none" stroke="{stroke_color}" '
@@ -72,9 +72,9 @@ class DiffBezierRenderer(nn.Module):
         t = torch.linspace(0.0, 1.0, num_segments + 1).view(1, 1, num_segments + 1, 1)
         self.register_buffer("t", t)
 
-    def forward(self, strokes: torch.Tensor, milestones: tuple[int, ...] = (16, 40, 64)) -> dict[int, torch.Tensor]:
-        B, N, _ = strokes.shape
-        P = self.img_size * self.img_size
+    def forward(self, strokes: torch.Tensor) -> torch.Tensor:
+        """Рендерит пачку из K штрихов (B, K, 9) -> (B, 1, H, W)."""
+        B, K, _ = strokes.shape
         p0, c1, c2, p1, w = BezierStrokeTokenizer.decode_control_points(strokes)
 
         t = self.t
@@ -89,29 +89,14 @@ class DiffBezierRenderer(nn.Module):
         AB = (pts[:, :, 1:, :] - pts[:, :, :-1, :]).unsqueeze(3)
         ab_sq = (AB * AB).sum(-1, keepdim=True) + 1e-6
 
-        log_trans = torch.zeros((B, P), device=strokes.device, dtype=strokes.dtype)
-        outputs = {}
+        AP = self.grid - A
+        u = ((AP * AB).sum(-1, keepdim=True) / ab_sq).clamp(0.0, 1.0)
+        diff = AP - u * AB
+        dist_sq = (diff * diff).sum(-1).min(dim=2).values  # (B, K, P)
 
-        chunk = 8
-        for s in range(0, N, chunk):
-            e = min(N, s + chunk)
-            AP = self.grid - A[:, s:e]
-            u = ((AP * AB[:, s:e]).sum(-1, keepdim=True) / ab_sq[:, s:e]).clamp(0.0, 1.0)
-            diff = AP - u * AB[:, s:e]
-            dist_sq = (diff * diff).sum(-1).min(dim=2).values
-
-            w_c = w[:, s:e]
-            # Фиксированная плотная тушь 0.85 — коллапс пустого листа невозможен!
-            ink = 0.85 * torch.exp(-dist_sq / (2.0 * (w_c ** 2) + 1e-6))
-            log_trans = log_trans + torch.log((1.0 - ink.clamp(0.0, 0.98)).clamp(min=1e-4)).sum(dim=1)
-
-            for m in milestones:
-                if s < m <= e:
-                    outputs[m] = (1.0 - torch.exp(log_trans)).view(B, 1, self.img_size, self.img_size)
-
-        if N not in outputs:
-            outputs[N] = (1.0 - torch.exp(log_trans)).view(B, 1, self.img_size, self.img_size)
-        return outputs
+        ink = 0.85 * torch.exp(-dist_sq / (2.0 * (w ** 2) + 1e-6))
+        log_trans = torch.log((1.0 - ink.clamp(0.0, 0.98)).clamp(min=1e-4)).sum(dim=1)
+        return (1.0 - torch.exp(log_trans)).view(B, 1, self.img_size, self.img_size)
 
 
 class ResConvBlock(nn.Module):
@@ -152,27 +137,35 @@ def soft_dice_loss(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-4) 
     return (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
 
 
-class NeuralVectorPainter(nn.Module):
+class IterativeVectorPainter(nn.Module):
+    """
+    Итеративный художник: делает num_steps подходов по strokes_per_step кривых Безье.
+    На каждом шаге смотрит на [Цель, Текущий холст, Что ещё не дорисовали].
+    """
     def __init__(
         self,
         d_model: int = 256,
         nhead: int = 8,
-        num_layers: int = 6,
-        num_strokes: int = 64,
+        num_layers: int = 4,
+        num_steps: int = 8,
+        strokes_per_step: int = 8,
         img_size: int = 96,
     ):
         super().__init__()
-        self.num_strokes = num_strokes
+        self.num_steps = num_steps
+        self.strokes_per_step = strokes_per_step
 
+        # 96x96 -> 48 -> 24 -> 12x12 (144 пространственных токена для высокой точности!)
         self.vision_enc = nn.Sequential(
-            ResConvBlock(1, 64, stride=2),
+            ResConvBlock(3, 64, stride=2),
             ResConvBlock(64, 128, stride=2),
             ResConvBlock(128, d_model, stride=2),
-            ResConvBlock(d_model, d_model, stride=2),
+            ResConvBlock(d_model, d_model, stride=1),
         )
-        self.vis_pos_emb = nn.Parameter(torch.randn(1, 36, d_model) * 0.02)
+        self.vis_pos_emb = nn.Parameter(torch.randn(1, 144, d_model) * 0.02)
+        self.step_emb = nn.Embedding(num_steps, d_model)
+        self.stroke_queries = nn.Parameter(torch.randn(1, strokes_per_step, d_model) * 0.35)
 
-        self.stroke_queries = nn.Parameter(torch.randn(1, num_strokes, d_model) * 0.35)
         dec_layer = nn.TransformerDecoderLayer(
             d_model=d_model, nhead=nhead, dim_feedforward=d_model * 4,
             dropout=0.1, activation="gelu", batch_first=True, norm_first=True,
@@ -187,46 +180,66 @@ class NeuralVectorPainter(nn.Module):
         )
         self.renderer = DiffBezierRenderer(img_size=img_size, num_segments=12)
 
-    def predict_strokes(self, target_img: torch.Tensor) -> torch.Tensor:
+    def predict_step(self, target_img: torch.Tensor, canvas_prev: torch.Tensor, step_idx: int) -> torch.Tensor:
         B = target_img.size(0)
-        vis = self.vision_enc(target_img).flatten(2).transpose(1, 2) + self.vis_pos_emb
+        residual = (target_img - canvas_prev).clamp(min=0.0)
+        inp = torch.cat([target_img, canvas_prev, residual], dim=1)  # (B, 3, 96, 96)
 
-        queries = self.stroke_queries.expand(B, -1, -1)
-        causal_mask = torch.triu(
-            torch.ones(self.num_strokes, self.num_strokes, device=target_img.device, dtype=torch.bool),
-            diagonal=1,
-        )
-        h = self.norm(self.decoder(tgt=queries, memory=vis, tgt_mask=causal_mask))
-        raw = self.stroke_head(h)  # (B, N, 9)
+        vis = self.vision_enc(inp).flatten(2).transpose(1, 2) + self.vis_pos_emb  # (B, 144, D)
+        s_e = self.step_emb(torch.full((B,), step_idx, dtype=torch.long, device=target_img.device)).unsqueeze(1)
+        queries = self.stroke_queries.expand(B, -1, -1) + s_e
+
+        h = self.norm(self.decoder(tgt=queries, memory=vis))
+        raw = self.stroke_head(h)  # (B, 8, 9)
 
         p0 = torch.tanh(raw[..., 0:2]) * 0.94
         p1 = torch.tanh(raw[..., 2:4]) * 0.94
         dc1 = torch.tanh(raw[..., 4:6]) * 0.45
         dc2 = torch.tanh(raw[..., 6:8]) * 0.45
-        w = 0.012 + 0.022 * torch.sigmoid(raw[..., 8:9])
+        # Тонкий чистый манга-линер
+        w = 0.008 + 0.011 * torch.sigmoid(raw[..., 8:9])
         return torch.cat([p0, p1, dc1, dc2, w], dim=-1)
 
+    @torch.no_grad()
+    def paint_full(self, target_img: torch.Tensor) -> torch.Tensor:
+        self.eval()
+        canvas = torch.zeros_like(target_img)
+        all_strokes = []
+        for k in range(self.num_steps):
+            s_k = self.predict_step(target_img, canvas, k)
+            ink_k = self.renderer(s_k)
+            canvas = canvas + (1.0 - canvas) * ink_k
+            all_strokes.append(s_k)
+        return torch.cat(all_strokes, dim=1)  # (B, 64, 9)
+
     def compute_loss(self, target_img: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
-        strokes = self.predict_strokes(target_img)
-        renders = self.renderer(strokes, milestones=(16, 40, 64))
+        canvas = torch.zeros_like(target_img)
+        total_loss = torch.tensor(0.0, device=target_img.device)
+        last_dice = 0.0
 
-        def scale_loss(pred, tgt, sigma):
-            if sigma > 0:
-                pred = gaussian_blur_2d(pred, sigma)
-                tgt = gaussian_blur_2d(tgt, sigma)
-            return 0.7 * soft_dice_loss(pred, tgt) + 0.3 * F.l1_loss(pred, tgt)
+        for k in range(self.num_steps):
+            canvas_prev = canvas.detach()
+            s_k = self.predict_step(target_img, canvas_prev, k)
+            ink_k = self.renderer(s_k)
+            canvas = canvas_prev + (1.0 - canvas_prev) * ink_k
 
-        loss_coarse = scale_loss(renders[16], target_img, 3.5)
-        loss_mid = scale_loss(renders[40], target_img, 1.5)
-        loss_fine = scale_loss(renders[64], target_img, 0.7) + scale_loss(renders[64], target_img, 0.0)
+            # Прогрессивный фокус: первые шаги — крупная форма, потом — резкие детали
+            sigma = 2.0 if k < 2 else (0.8 if k < 5 else 0.0)
+            c_s = gaussian_blur_2d(canvas, sigma)
+            t_s = gaussian_blur_2d(target_img, sigma)
 
-        dc_reg = (strokes[..., 4:8] ** 2).mean()
-        chord = torch.norm(strokes[..., 2:4] - strokes[..., 0:2], dim=-1)
-        short_pen = F.relu(0.05 - chord).mean()
+            dice = soft_dice_loss(c_s, t_s)
+            l1 = F.l1_loss(c_s, t_s)
 
-        total = 1.0 * loss_coarse + 1.2 * loss_mid + 2.0 * loss_fine + 0.08 * dc_reg + 0.15 * short_pen
-        return total, {
-            "loss": total.item(),
-            "fine": loss_fine.item(),
-            "coarse": loss_coarse.item(),
-        }
+            # Запрещаем рисовать поверх уже нарисованных линий!
+            overlap_pen = (canvas_prev * ink_k).mean()
+            dc_reg = (s_k[..., 4:8] ** 2).mean()
+            chord = torch.norm(s_k[..., 2:4] - s_k[..., 0:2], dim=-1)
+            short_pen = F.relu(0.05 - chord).mean()
+
+            step_loss = (0.75 * dice + 0.25 * l1) + 1.5 * overlap_pen + 0.05 * dc_reg + 0.12 * short_pen
+            total_loss = total_loss + step_loss
+            last_dice = dice.item()
+
+        avg_loss = total_loss / self.num_steps
+        return avg_loss, {"loss": avg_loss.item(), "dice": last_dice}
