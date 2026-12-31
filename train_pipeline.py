@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
-from vector_artist import BezierStrokeTokenizer, IterativeVectorPainter
+from vector_artist import BezierStrokeTokenizer, GridAnchoredVectorPainter
 
 SAVE_DIR = "/content/drive/MyDrive/VectorArtist" if os.path.exists("/content/drive/MyDrive") else "."
 
@@ -39,7 +39,6 @@ def load_anime_rasters(limit: int = 1500):
         print(f"Загружаю локальный кэш из {local_cache}...")
         return torch.load(local_cache, weights_only=False)
 
-    # Автопоиск готового кэша в /kaggle/input (если подключён Output прошлой версии!)
     kaggle_caches = glob.glob("/kaggle/input/**/anime_ink_96_cache.pt", recursive=True)
     if kaggle_caches:
         print(f"Найден готовый кэш в Kaggle Input: {kaggle_caches[0]}!")
@@ -65,8 +64,8 @@ def load_anime_rasters(limit: int = 1500):
     return tensor_data
 
 
-def save_bezier_gif(strokes: torch.Tensor, out_path: str, size: int = 320):
-    p0, c1, c2, p1, w = BezierStrokeTokenizer.decode_control_points(strokes.detach().cpu())
+def save_bezier_gif(strokes: torch.Tensor, out_path: str, size: int = 320, alpha_thresh: float = 0.30):
+    p0, c1, c2, p1, w, alpha = BezierStrokeTokenizer.decode_control_points(strokes.detach().cpu())
     t = torch.linspace(0.0, 1.0, 20).view(1, 20, 1)
     omt = 1.0 - t
     pts = (
@@ -80,8 +79,10 @@ def save_bezier_gif(strokes: torch.Tensor, out_path: str, size: int = 320):
     half = size / 2.0
 
     for i in range(pts.size(0)):
+        if alpha[i, 0].item() < alpha_thresh:
+            continue
         poly = (pts[i].numpy() * half + half).astype(np.int32).reshape(-1, 1, 2)
-        thick = max(1, int(round(w[i, 0].item() * half * 0.9)))
+        thick = max(1, int(round(w[i, 0].item() * half * 0.85)))
         cv2.polylines(canvas, [poly], False, (22, 22, 26), thickness=thick, lineType=cv2.LINE_AA)
         frames.append(PILImage.fromarray(canvas.copy()))
 
@@ -115,19 +116,16 @@ def train():
     dataset = AnimeInkDataset(data_u8, augment=True)
     loader = DataLoader(dataset, batch_size=24, shuffle=True, num_workers=2, pin_memory=(device == "cuda"))
 
-    model = IterativeVectorPainter(
-        d_model=256, nhead=8, num_layers=4, num_steps=8, strokes_per_step=8, img_size=96
-    ).to(device)
-
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01)
-    epochs = 50
+    model = GridAnchoredVectorPainter(img_size=96).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=0.01)
+    epochs = 40
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs * len(loader))
     tok = BezierStrokeTokenizer()
 
     ref_imgs = (data_u8[:2].float() / 255.0).unsqueeze(1).to(device)
     for idx in range(2):
         ref_png = ((1.0 - data_u8[idx].numpy().astype(np.float32) / 255.0) * 255.0).astype(np.uint8)
-        cv2.imwrite(os.path.join(prev_dir, f"v7_target_{idx}.png"), ref_png)
+        cv2.imwrite(os.path.join(prev_dir, f"v8_target_{idx}.png"), ref_png)
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -144,18 +142,18 @@ def train():
             scheduler.step()
 
             total_loss += metrics["loss"]
-            pbar.set_postfix(loss=f"{metrics['loss']:.3f}", dice=f"{metrics['dice']:.3f}")
+            pbar.set_postfix(loss=f"{metrics['loss']:.3f}", dice2=f"{metrics['dice2']:.3f}")
 
         if epoch % 5 == 0 or epoch == 1:
             print(f"[Epoch {epoch}] Avg Loss: {total_loss / len(loader):.4f}")
 
-        if epoch in (1, 10, 25, 40, 50):
-            torch.save(model.state_dict(), os.path.join(ckpt_dir, f"painter_v7_ep{epoch}.pt"))
+        if epoch in (1, 10, 20, 30, 40):
+            torch.save(model.state_dict(), os.path.join(ckpt_dir, f"painter_v8_ep{epoch}.pt"))
             pred_strokes = model.paint_full(ref_imgs)
             for idx in range(2):
-                with open(os.path.join(prev_dir, f"v7_draw_{idx}_ep{epoch}.svg"), "w", encoding="utf-8") as f:
+                with open(os.path.join(prev_dir, f"v8_draw_{idx}_ep{epoch}.svg"), "w", encoding="utf-8") as f:
                     f.write(tok.strokes_to_svg(pred_strokes[idx]))
-                save_bezier_gif(pred_strokes[idx], os.path.join(prev_dir, f"v7_timelapse_{idx}_ep{epoch}.gif"))
+                save_bezier_gif(pred_strokes[idx], os.path.join(prev_dir, f"v8_timelapse_{idx}_ep{epoch}.gif"))
 
 
 if __name__ == "__main__":
